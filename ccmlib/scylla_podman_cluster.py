@@ -1316,8 +1316,12 @@ class ScyllaPodmanCluster(ScyllaCluster):
         available = min(available, len(allowed))
         # Running nodes keep their actual CPUs, so restarted nodes cannot overlap them.
         assignments = {by_container[name].name: cpus for name, cpus in own_running.items()}
+        # smp() is the value the node was last started with (start() sets it
+        # before calling _start_scylla(), so it is exact for a node that is
+        # being started); a node that was never started has none yet, so
+        # use the value it is configured to start with.
         node_cpu_counts = [
-            (node, int(node.smp())) for node in nodes if node.name not in assignments
+            (node, int(node.smp() or node._conf_smp)) for node in nodes if node.name not in assignments
         ]
         total_cores_needed = sum(node_smp for _, node_smp in node_cpu_counts)
 
