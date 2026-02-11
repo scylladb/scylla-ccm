@@ -75,7 +75,27 @@ class ClusterFactory():
                 cluster.use_vnodes = data['use_vnodes']
             if 'ipprefix' in data:
                 cluster.ipprefix = data['ipprefix']
+            # Monitoring port offsets derive from id, and _update_config() writes it back.
+            if 'id' in data:
+                cluster.id = data['id']
 
+            # Restore monitoring settings
+            if 'monitoring_enabled' in data:
+                cluster.monitoring_enabled = data['monitoring_enabled']
+            if 'monitoring_dir' in data:
+                cluster.monitoring_dir = data['monitoring_dir']
+            if 'grafana_port' in data:
+                cluster.grafana_port = data['grafana_port']
+            if 'prometheus_port' in data:
+                cluster.prometheus_port = data['prometheus_port']
+            if 'alertmanager_port' in data:
+                cluster.alertmanager_port = data['alertmanager_port']
+            if 'monitoring_alertmanager' in data:
+                cluster.monitoring_alertmanager = data['monitoring_alertmanager']
+            if 'monitoring_bind_address' in data:
+                cluster.monitoring_bind_address = data['monitoring_bind_address']
+            if 'monitoring_runtime' in data:
+                cluster.monitoring_runtime = data['monitoring_runtime']
 
         except KeyError as k:
             raise common.LoadError("Error Loading " + filename + ", missing property:" + str(k))

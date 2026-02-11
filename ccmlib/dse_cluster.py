@@ -41,8 +41,9 @@ class DseCluster(Cluster):
         self.start_opscenter()
         return started
 
-    def stop(self, wait=True, gently=True):
-        not_running = super(DseCluster, self).stop(wait, gently)
+    def stop(self, wait=True, gently=True, wait_other_notice=False, other_nodes=None, wait_seconds=127, keep_monitoring=False):
+        not_running = super(DseCluster, self).stop(wait, gently, wait_other_notice=wait_other_notice, other_nodes=other_nodes,
+                                                   wait_seconds=wait_seconds, keep_monitoring=keep_monitoring)
         self.stop_opscenter()
         return not_running
 

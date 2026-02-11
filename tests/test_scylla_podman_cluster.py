@@ -317,6 +317,18 @@ class TestPodmanNetworkTopology:
         with pytest.raises(ValueError, match="gateway"):
             PodmanNetworkTopology(cluster_name="test", topology=topology)
 
+    def test_validation_reserves_monitoring_ip(self):
+        """253 nodes would take gateway-1, which monitoring's Prometheus uses."""
+        topology = OrderedDict([("dc1", OrderedDict([("RAC1", 253)]))])
+        with pytest.raises(ValueError, match="monitoring"):
+            PodmanNetworkTopology(cluster_name="test", topology=topology)
+        PodmanNetworkTopology(cluster_name="test", topology=OrderedDict([("dc1", OrderedDict([("RAC1", 252)]))]))
+        # A rack saved before the reservation must still load (to stop/remove it).
+        loaded = PodmanNetworkTopology.from_dict("test", {"topology": {"dc1": {"RAC1": 253}}})
+        assert len(loaded.node_assignments) == 253
+        with pytest.raises(ValueError, match=r"max 253 nodes per rack \(gateway is at .254\)$"):
+            PodmanNetworkTopology.from_dict("test", {"topology": {"dc1": {"RAC1": 254}}})
+
     def test_validation_too_many_racks(self):
         """More than 255 racks should fail (subnet exhaustion)."""
         racks = OrderedDict([(f"RAC{i}", 1) for i in range(1, 257)])
@@ -994,6 +1006,20 @@ class TestPodmanClusterBehavior:
 
         assert cleared == ["node2"]
 
+    def test_clear_stops_monitoring_first(self):
+        from ccmlib.scylla_podman_cluster import ScyllaPodmanCluster
+
+        cluster = object.__new__(ScyllaPodmanCluster)
+        order = []
+        cluster.nodes = OrderedDict(node1=SimpleNamespace(name="node1", clear=lambda: order.append("clear")))
+        cluster._stop_monitoring = lambda: order.append("monitoring")
+        cluster._batch_remove_nodes = lambda nodes: order.append("rm") or set()
+        cluster.clear()
+        assert order == ["monitoring", "rm", "clear"]
+
+        cluster._stop_monitoring = lambda: (_ for _ in ()).throw(RuntimeError("podman gone"))
+        cluster.clear()  # monitoring errors are only logged
+
     def test_failed_populate_rollback_keeps_reused_networks(self, monkeypatch):
         from ccmlib.scylla_podman_cluster import PodmanNetworkTopology
 
@@ -1015,17 +1041,20 @@ class TestPodmanClusterBehavior:
 
         cluster = object.__new__(ScyllaPodmanCluster)
         destroyed = []
-        cluster.network_topology = SimpleNamespace(destroy_networks=lambda: destroyed.append(True))
+        cluster.network_topology = SimpleNamespace(destroy_networks=lambda: destroyed.append("networks"))
         cluster.nodes = OrderedDict(node1=SimpleNamespace(name="node1"))
         cluster._log_manager = None
         cluster._batch_remove_nodes = lambda nodes: {"node1"}
+        # stop() never runs on this path: monitoring must still go before its networks do
+        cluster.monitoring_stack = SimpleNamespace(stop=lambda: destroyed.append("monitoring"))
+        cluster._reconnect_monitoring_stack = lambda: None
         monkeypatch.setattr(
             "ccmlib.cluster.Cluster.remove", lambda self, **kw: pytest.fail("must not delete dirs")
         )
 
         with pytest.raises(RuntimeError, match="node1"):
             cluster.remove()
-        assert destroyed == [True]
+        assert destroyed == ["monitoring", "networks"]
 
     def test_remove_node_keeps_dir_when_container_survives(self, monkeypatch):
         from ccmlib.scylla_podman_cluster import ScyllaPodmanCluster
@@ -2685,6 +2714,12 @@ class TestCpuPinning:
         cluster.inter_rack_delay_ms = 1
         cluster.inter_dc_delay_ms = 40
         cluster.packet_loss_percent = 0.0
+        cluster.monitoring_enabled = False
+        cluster.monitoring_dir = None
+        cluster.grafana_port = 3000
+        cluster.prometheus_port = 9090
+        cluster.alertmanager_port = 9093
+        cluster.monitoring_alertmanager = True
 
         monkeypatch.setattr(cluster, "get_path", lambda: str(tmp_path))
 
@@ -2718,6 +2753,12 @@ class TestCpuPinning:
         cluster.inter_rack_delay_ms = 1
         cluster.inter_dc_delay_ms = 40
         cluster.packet_loss_percent = 0.0
+        cluster.monitoring_enabled = False
+        cluster.monitoring_dir = None
+        cluster.grafana_port = 3000
+        cluster.prometheus_port = 9090
+        cluster.alertmanager_port = 9093
+        cluster.monitoring_alertmanager = True
 
         monkeypatch.setattr(cluster, "get_path", lambda: str(tmp_path))
 
