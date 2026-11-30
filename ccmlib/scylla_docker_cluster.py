@@ -1,4 +1,5 @@
 import os
+import shlex
 import shutil
 import subprocess
 import types
@@ -341,7 +342,7 @@ class ScyllaDockerNode(ScyllaNode):
 
                 # Append scylla args to the entrypoint script
                 if command:
-                    entrypoint_script += ' ' + ' '.join(command)
+                    entrypoint_script += ' ' + shlex.join(command)
 
                 # Run container as root so the entrypoint can fix
                 # ownership of host-mounted volumes before launching
@@ -505,28 +506,29 @@ class ScyllaDockerNode(ScyllaNode):
     @staticmethod
     def filter_args(args):
         cleaned_args = []
-        # boolean args that are handled different in docker commandline parser
-        if '--overprovisioned' in args:
-            args.remove('--overprovisioned')
-            args += ['--overprovisioned', '1']
-
-        for arg, value in common.grouper(2, args[3:], padvalue=''):
-            if arg == '--developer-mode' and value == 'true':
-                value = '1'
-
-            # handle duplicates in  https://github.com/scylladb/scylla/pull/7458 was merged
-            if arg in ['--log-to-stdout', '--default-log-level']:
+        overprovisioned = None
+        # args[:3] is the launcher preamble; pass every scylla flag through so
+        # SCYLLA_EXT_OPTS isn't silently dropped (the entrypoint forwards unknown args).
+        rest = args[3:]
+        i = 0
+        while i < len(rest):
+            arg = rest[i]
+            values = [rest[i + 1]] if i + 1 < len(rest) and not rest[i + 1].startswith('--') else []
+            i += 1 + len(values)
+            # the entrypoint only accepts 0/1 for these
+            if arg in ('--developer-mode', '--overprovisioned', '--io-setup') and values:
+                values = [{'true': '1', 'yes': '1', 'false': '0', 'no': '0'}.get(values[0].lower(), values[0])]
+            # ccm appends a bare one even if SCYLLA_EXT_OPTS set it; an explicit value wins
+            if arg == '--overprovisioned':
+                overprovisioned = values or overprovisioned or ['1']
                 continue
-
-            # handle code before https://github.com/scylladb/scylla/pull/7458 was merged
-            if arg in ['--experimental', '--seeds', '--cpuset', '--smp', '--reserve-memory', '--overprovisioned',
-                       '--io-setup', '--listen-address', '--rpc-address', '--broadcast-address',
-                       '--broadcast-rpc-address', '--api-address', '--alternator-address', '--alternator-port',
-                       '--alternator-https-port', '--alternator-write-isolation', '--disable-version-check',
-                       '--authenticator', '--authorizer', '--cluster-name', '--endpoint-snitch',
-                       '--replace-address-first-boot']:
-                cleaned_args.append(arg)
-                cleaned_args.append(value)
+            # the image's SCYLLA_ARGS sets these; passing them again makes scylla exit
+            if arg in ('--log-to-stdout', '--log-to-syslog', '--network-stack'):
+                LOGGER.warning(f"Ignoring {arg} for docker node: set by the scylla image")
+                continue
+            cleaned_args += [arg] + values
+        if overprovisioned:
+            cleaned_args += ['--overprovisioned'] + overprovisioned
         return cleaned_args
 
     def _start_scylla(self, args, marks, update_pid, wait_other_notice,
