@@ -105,3 +105,27 @@ class TestProcessOptsShortForms:
         """Verify the OPTION_ALIASES constant has the expected mappings."""
         assert OPTION_ALIASES['-c'] == '--smp'
         assert OPTION_ALIASES['-m'] == '--memory'
+
+
+def test_docker_filter_args_passes_ext_opts_through():
+    """Docker nodes must not silently drop scylla flags (e.g. from SCYLLA_EXT_OPTS)."""
+    from ccmlib.scylla_docker_cluster import ScyllaDockerNode
+    args = ['scylla', '--options-file', 'x.yaml', '--log-to-stdout', '1',
+            '--linux-aio-nowait', '0', '--developer-mode', 'true',
+            '--overprovisioned', '--some-bool-flag', '--smp', '2', '--default-log-level', 'info']
+    assert ScyllaDockerNode.filter_args(args) == [
+        '--linux-aio-nowait', '0', '--developer-mode', '1', '--some-bool-flag',
+        '--smp', '2', '--default-log-level', 'info', '--overprovisioned', '1']
+
+
+def test_docker_filter_args_dedups_overprovisioned():
+    from ccmlib.scylla_docker_cluster import ScyllaDockerNode
+    args = ['scylla', '--options-file', 'x.yaml', '--smp', '1', '--overprovisioned', '--overprovisioned']
+    assert ScyllaDockerNode.filter_args(args) == ['--smp', '1', '--overprovisioned', '1']
+
+
+def test_docker_filter_args_bool_values_and_explicit_overprovisioned():
+    from ccmlib.scylla_docker_cluster import ScyllaDockerNode
+    args = ['scylla', '--options-file', 'x.yaml', '--overprovisioned', '0', '--developer-mode', 'false',
+            '--network-stack', 'posix', '--overprovisioned']
+    assert ScyllaDockerNode.filter_args(args) == ['--developer-mode', '0', '--overprovisioned', '0']

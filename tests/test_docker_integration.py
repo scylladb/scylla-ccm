@@ -324,8 +324,9 @@ class TestDockerErrorHandling:
             # Creating a cluster with invalid image should raise an error
             # when trying to validate/pull the image
             # Note: This may succeed if image validation is skipped
+            cluster = None
             try:
-                ScyllaDockerCluster(
+                cluster = ScyllaDockerCluster(
                     tmpdir,
                     'test-invalid',
                     docker_image='nonexistent/invalid:tag'
@@ -335,6 +336,10 @@ class TestDockerErrorHandling:
             except ContainerImageNotFoundError:
                 # Expected behavior
                 pass
+            finally:
+                # the constructor already created the cluster network
+                if cluster:
+                    cluster.remove()
 
 
 @pytest.mark.docker

@@ -159,9 +159,10 @@ class ContainerClient(ABC):
         cmd.extend(['--name', name])
 
         if volumes:
-            # Podman needs :z for SELinux relabeling on shared volumes
-            vol_suffix = ':z' if self.runtime_name == 'podman' else ''
+            # :z relabels for SELinux (docker may be podman underneath; no-op without SELinux);
+            # podman refuses to relabel /tmp.
             for host_path, container_path in volumes.items():
+                vol_suffix = '' if os.path.realpath(host_path) == os.path.realpath('/tmp') else ':z'
                 cmd.extend(['-v', f'{host_path}:{container_path}{vol_suffix}'])
 
         if ports:

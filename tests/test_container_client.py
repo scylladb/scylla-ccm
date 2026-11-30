@@ -88,7 +88,8 @@ class TestDockerClient:
         
         volumes = {
             '/host/data': '/container/data',
-            '/host/config': '/etc/scylla'
+            '/host/config': '/etc/scylla',
+            '/tmp': '/tmp',
         }
         
         client.run_container(
@@ -102,8 +103,9 @@ class TestDockerClient:
         # Check volume mounts
         assert '-v' in args
         mount_args = [args[i+1] for i, x in enumerate(args) if x == '-v']
-        assert '/host/data:/container/data' in mount_args
-        assert '/host/config:/etc/scylla' in mount_args
+        assert '/host/data:/container/data:z' in mount_args
+        assert '/host/config:/etc/scylla:z' in mount_args
+        assert '/tmp:/tmp' in mount_args
     
     def test_run_container_with_ports(self, mock_run, mock_which):
         """Test running container with port mappings."""

@@ -65,14 +65,13 @@ def docker_cluster(test_dir, test_id):
         'truncate_request_timeout_in_ms': timeout,
         'request_timeout_in_ms': timeout
     })
-    cluster.populate(3)
-    cluster.start(wait_for_binary_proto=True)
     try:
+        cluster.populate(3)
+        cluster.start(wait_for_binary_proto=True)
         yield cluster
     finally:
-        cluster.clear()
         # clear() only stops scylla; the containers and cluster network would
-        # otherwise outlive the session.
+        # otherwise outlive the session, also when start() failed.
         cluster.remove()
 
 
@@ -90,9 +89,9 @@ def relocatable_cluster(test_dir, test_id):
         'skip_wait_for_gossip_to_settle': 0,
         'ring_delay_ms': 0,
     })
-    cluster.populate(1)
-    cluster.start(wait_for_binary_proto=True)
     try:
+        cluster.populate(1)
+        cluster.start(wait_for_binary_proto=True)
         yield cluster
     finally:
         cluster.clear()
@@ -116,12 +115,12 @@ def podman_cluster(test_dir, test_id):
         'truncate_request_timeout_in_ms': timeout,
         'request_timeout_in_ms': timeout
     })
-    cluster.populate(1)
-    cluster.start(wait_for_binary_proto=True)
     try:
+        cluster.populate(1)
+        cluster.start(wait_for_binary_proto=True)
         yield cluster
     finally:
-        cluster.clear()
+        cluster.remove()
 
 
 @pytest.fixture(scope="session")
