@@ -890,6 +890,14 @@ class ScyllaNode(Node):
 
         if self.scylla_manager and self.scylla_manager.is_agent_available:
             self.start_scylla_manager_agent()
+
+        # `ccm nodeX start` brings up an enabled stack too; --no-wait must not block on it.
+        if not no_wait:
+            try:
+                self.cluster._ensure_monitoring_started(retry_failed=False)
+            except Exception as e:  # scylla is already up: a monitoring error must not fail its start
+                self.warning(f"Failed to start monitoring: {e}")
+        self.cluster._notify_topology_change()
         return scylla_process
 
     def start_dse(self,
@@ -1133,6 +1141,8 @@ class ScyllaNode(Node):
 
         if wait or wait_other_notice:
             self.wait_until_stopped(wait_seconds, marks, dump_core=gently)
+            # Without the wait the process is still alive and would stay in the targets.
+            self.cluster._notify_topology_change()
 
         return was_running
 

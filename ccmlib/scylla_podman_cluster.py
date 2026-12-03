@@ -645,6 +645,7 @@ class PodmanNetworkTopology:
         inter_dc_delay_ms=50,
         packet_loss_percent=0.0,
         subnet_prefix=DEFAULT_RACK_SUBNET_PREFIX,
+        reserve_monitoring_ip=True,
     ):
         """
         Args:
@@ -654,6 +655,8 @@ class PodmanNetworkTopology:
             inter_dc_delay_ms: Latency in ms between different DCs
             packet_loss_percent: Packet loss percentage for cross-DC traffic
             subnet_prefix: The 10.x prefix used for rack subnets (for example 10.89)
+            reserve_monitoring_ip: keep gateway-1 free for Prometheus (off on load,
+                so racks saved before the reservation still load)
         """
         self.cluster_name = cluster_name
         self.topology = topology
@@ -671,6 +674,7 @@ class PodmanNetworkTopology:
         self.inter_dc_delay_ms = inter_dc_delay_ms
         self.packet_loss_percent = packet_loss_percent
         self.subnet_prefix = subnet_prefix
+        self.reserve_monitoring_ip = reserve_monitoring_ip
 
         # Mapping: (dc, rack) -> {network_name, subnet, gateway, rack_idx}
         self.rack_networks = OrderedDict()
@@ -702,12 +706,14 @@ class PodmanNetworkTopology:
                 gateway = f"{self.subnet_prefix}.{rack_idx}.{RACK_GATEWAY_HOST}"
                 network_name = self._network_name(dc, rack)
 
-                # Validate node count won't collide with gateway
-                if node_count >= RACK_GATEWAY_HOST:
+                # Gateway-1 is reserved for the monitoring Prometheus, which can be enabled later.
+                max_nodes = RACK_GATEWAY_HOST - (2 if self.reserve_monitoring_ip else 1)
+                if node_count > max_nodes:
+                    reserved = f", monitoring at .{RACK_GATEWAY_HOST - 1}" if self.reserve_monitoring_ip else ""
                     raise ValueError(
                         f"Too many nodes ({node_count}) in {dc}/{rack}: "
-                        f"max {RACK_GATEWAY_HOST - 1} nodes per rack "
-                        f"(gateway is at .{RACK_GATEWAY_HOST})"
+                        f"max {max_nodes} nodes per rack "
+                        f"(gateway is at .{RACK_GATEWAY_HOST}{reserved})"
                     )
 
                 self.rack_networks[(dc, rack)] = {
@@ -1007,6 +1013,7 @@ class PodmanNetworkTopology:
             inter_dc_delay_ms=data.get("inter_dc_delay_ms", 50),
             packet_loss_percent=data.get("packet_loss_percent", 0.0),
             subnet_prefix=data.get("subnet_prefix", DEFAULT_RACK_SUBNET_PREFIX),
+            reserve_monitoring_ip=False,
         )
 
 
@@ -1638,6 +1645,11 @@ class ScyllaPodmanCluster(ScyllaCluster):
         before wiping data, while preserving the current topology so the
         cluster can be started again in the same process.
         """
+        # Like base clear() -> stop(): don't leave the stack scraping removed nodes.
+        try:
+            self._stop_monitoring()
+        except Exception:
+            LOGGER.warning("Failed to stop monitoring during clear()", exc_info=True)
         # Force-stop and remove all node containers (podman rm -f handles running containers).
         # Keep the topology in memory so `cluster.start()` can recreate the
         # containers and reuse the same rack networks in this process.
@@ -1658,7 +1670,8 @@ class ScyllaPodmanCluster(ScyllaCluster):
             )
 
     def remove(
-        self, node=None, wait_other_notice=False, other_nodes=None, remove_node_dir=True
+        self, node=None, wait_other_notice=False, other_nodes=None, remove_node_dir=True,
+        keep_monitoring=False,
     ):
         """Remove the cluster or a single node: stop containers, remove networks."""
         if node is not None:
@@ -1696,6 +1709,7 @@ class ScyllaPodmanCluster(ScyllaCluster):
                         "Failed to stop log manager during remove()",
                         exc_info=True,
                     )
+            removed = False
             try:
                 if failed_nodes:
                     # surviving containers still use their bind-mounted node dirs
@@ -1707,10 +1721,22 @@ class ScyllaPodmanCluster(ScyllaCluster):
                     wait_other_notice=wait_other_notice,
                     other_nodes=other_nodes,
                     remove_node_dir=remove_node_dir,
+                    keep_monitoring=keep_monitoring,
                 )
+                removed = True
             finally:
+                if not removed and not keep_monitoring:
+                    # stop() never ran, and destroy_networks() would orphan Grafana/Alertmanager.
+                    try:
+                        self._reconnect_monitoring_stack()
+                        if self.monitoring_stack:
+                            self.monitoring_stack.stop()
+                    except Exception:
+                        LOGGER.warning("Failed to stop monitoring during remove()", exc_info=True)
                 if self.network_topology:
                     try:
+                        if keep_monitoring:
+                            self._detach_kept_monitoring()
                         self.network_topology.destroy_networks()
                     except Exception:
                         LOGGER.warning(
@@ -1742,6 +1768,7 @@ class ScyllaPodmanCluster(ScyllaCluster):
             "inter_rack_delay_ms": self.inter_rack_delay_ms,
             "inter_dc_delay_ms": self.inter_dc_delay_ms,
             "packet_loss_percent": self.packet_loss_percent,
+            **self._monitoring_config(),
         }
         if self.network_topology:
             cluster_config["network_topology"] = self.network_topology.to_dict()

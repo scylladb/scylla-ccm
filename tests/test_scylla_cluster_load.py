@@ -83,3 +83,30 @@ def test_factory_load_deleted_install_falls_back_to_setup(tmp_path, monkeypatch,
     monkeypatch.setattr(common, 'get_scylla_version', lambda install_dir: '2026.1.9')
     ClusterFactory.load(str(tmp_path), 'test')
     assert setup_calls == ['release:2026.1']
+
+
+def test_factory_load_restores_cluster_id(tmp_path, monkeypatch, setup_calls):
+    monkeypatch.setenv('CCM_CONFIG_DIR', str(tmp_path))
+    monkeypatch.setattr(common, 'validate_install_dir', lambda install_dir: None)
+    monkeypatch.setattr(common, 'get_scylla_version', lambda install_dir: '2026.1.9')
+    (tmp_path / 'test').mkdir()
+    (tmp_path / 'test' / 'cluster.conf').write_text(
+        f"name: test\nnodes: []\nseeds: []\nid: 3\n"
+        f"install_dir: {tmp_path / 'release' / '2026.1.9'}\nscylla_version: release:2026.1\n")
+
+    assert ClusterFactory.load(str(tmp_path), 'test').id == 3
+
+
+def test_factory_load_restores_monitoring_alertmanager(tmp_path, monkeypatch, setup_calls):
+    monkeypatch.setenv('CCM_CONFIG_DIR', str(tmp_path))
+    monkeypatch.setattr(common, 'validate_install_dir', lambda install_dir: None)
+    monkeypatch.setattr(common, 'get_scylla_version', lambda install_dir: '2026.1.9')
+    (tmp_path / 'test').mkdir()
+    (tmp_path / 'test' / 'cluster.conf').write_text(
+        f"name: test\nnodes: []\nseeds: []\nmonitoring_alertmanager: false\nmonitoring_bind_address: '::1'\n"
+        f"install_dir: {tmp_path / 'release' / '2026.1.9'}\nscylla_version: release:2026.1\n")
+
+    cluster = ClusterFactory.load(str(tmp_path), 'test')
+    assert cluster.monitoring_alertmanager is False
+    assert cluster._monitoring_config()['monitoring_alertmanager'] is False
+    assert cluster._monitoring_config()['monitoring_bind_address'] == '::1'

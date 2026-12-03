@@ -1,6 +1,7 @@
 # ccm clusters
 import os
 import shutil
+import sys
 import time
 import subprocess
 import signal
@@ -17,7 +18,11 @@ from ccmlib.cluster import Cluster
 from ccmlib.scylla_node import ScyllaNode
 from ccmlib.node import NodeError
 from ccmlib import scylla_repository
+from ccmlib.scylla_monitoring import MonitoringStack
 from ccmlib.utils.version import ComparableScyllaVersion
+
+# After a failed automatic monitoring start, node starts wait this long before retrying.
+MONITORING_RETRY_SECONDS = 600
 
 SNITCH = 'org.apache.cassandra.locator.GossipingPropertyFileSnitch'
 
@@ -201,15 +206,95 @@ class ScyllaCluster(Cluster):
 
         return started
 
+    def _reconnect_monitoring_stack(self):
+        """Each ccm invocation is a new process: re-attach containers a previous one left,
+        so stop()/remove() can tear them down."""
+        if self.monitoring_stack and self.monitoring_stack.is_running():
+            return  # already connected
+        stack = MonitoringStack(
+            self,
+            monitoring_dir=self.monitoring_dir,
+            grafana_port=self.grafana_port,
+            prometheus_port=self.prometheus_port,
+            alertmanager_port=self.alertmanager_port,
+            start_alertmanager=self.monitoring_alertmanager,
+            bind_address=getattr(self, 'monitoring_bind_address', None),
+        )
+        if stack.has_containers():  # also a half-started stack, so stop() can clean it up
+            self.monitoring_stack = stack
+
+    def _stop_monitoring(self):
+        if not (self.monitoring_enabled or os.path.isdir(os.path.join(self.get_path(), 'monitoring'))):
+            return
+        self._reconnect_monitoring_stack()
+        if self.monitoring_stack and self.monitoring_stack.has_containers():
+            try:
+                self.monitoring_stack.stop()
+            except Exception as e:
+                print(f"Warning: Failed to stop monitoring stack: {e}", file=sys.stderr)
+
+    def _detach_kept_monitoring(self):
+        """A kept Prometheus must leave the cluster networks before they are removed
+        (`network rm -f` would remove it too)."""
+        self._reconnect_monitoring_stack()
+        if self.monitoring_stack:
+            self.monitoring_stack.detach_cluster_networks()
+
+    def _ensure_monitoring_started(self, retry_failed=True):
+        """Start an enabled stack (blocking); failures only warn so they never block the cluster.
+        Skipped while start() is starting nodes: it calls this once afterwards."""
+        if not self.monitoring_enabled or getattr(self, '_notify_suspended', False):
+            return
+        monitoring_dir = os.path.join(self.get_path(), 'monitoring')
+        failed_marker = os.path.join(monitoring_dir, MonitoringStack.START_FAILED_MARKER)
+        # A failed start is slow (image pulls, timeouts): node starts (any process) skip retries for a while.
+        if not retry_failed and os.path.exists(failed_marker) and \
+                time.time() - os.path.getmtime(failed_marker) < MONITORING_RETRY_SECONDS:
+            return
+        self._reconnect_monitoring_stack()
+        if self.monitoring_stack and self.monitoring_stack.is_running():
+            return
+        try:
+            self.monitoring_stack = MonitoringStack(
+                self,
+                monitoring_dir=self.monitoring_dir,
+                grafana_port=self.grafana_port,
+                prometheus_port=self.prometheus_port,
+                alertmanager_port=self.alertmanager_port,
+                start_alertmanager=self.monitoring_alertmanager,
+            )
+            # Locks against concurrent `ccm nodeX start`s and skips a stack started meanwhile.
+            self.monitoring_stack.start()  # blocks until ready; clears the marker
+        except Exception as e:
+            os.makedirs(monitoring_dir, exist_ok=True)
+            open(failed_marker, 'w').close()
+            print(f"Warning: Failed to start monitoring stack: {e}", file=sys.stderr)
+
     # override cluster
     def start(self, no_wait=False, verbose=False, wait_for_binary_proto=None,
               wait_other_notice=None, jvm_args=None, profile_options=None,
               quiet_start=False):
         kwargs = dict(**locals())
         del kwargs['self']
-        started = self.start_nodes(**kwargs)
-        if self._scylla_manager and not self.skip_manager_server:
-            self._scylla_manager.start()
+        # Per-node target syncs are O(N^2); sync once after all nodes are up.
+        self._notify_suspended = True
+        started = None
+        try:
+            started = self.start_nodes(**kwargs)
+            if self._scylla_manager and not self.skip_manager_server:
+                self._scylla_manager.start()
+        finally:
+            self._notify_suspended = False
+            # Nodes that did start get synced even on failure; a monitoring error must not
+            # replace the node-start exception. Starting the stack blocks, so not for no_wait/failures.
+            try:
+                if not no_wait and started is not None:
+                    self._ensure_monitoring_started()
+                self._notify_topology_change()  # also reconnects to a stack started elsewhere
+                if no_wait and self.monitoring_enabled and not (self.monitoring_stack and self.monitoring_stack.is_running()):
+                    self.warning("Monitoring not started with --no-wait; run 'ccm monitoring start' or a blocking start")
+            except Exception as e:
+                self.warning(f"Failed to update monitoring: {e}")
 
         return started
 
@@ -236,12 +321,23 @@ class ScyllaCluster(Cluster):
 
         return [node for node in nodes if not node.is_running()]
 
-    def stop(self, wait=True, gently=True, wait_other_notice=False, other_nodes=None, wait_seconds=None):
+    def stop(self, wait=True, gently=True, wait_other_notice=False, other_nodes=None, wait_seconds=None, keep_monitoring=False):
+        # Reconnect to monitoring containers left by a previous process,
+        # then stop them before nodes go down (unless asked to keep them).
+        if not keep_monitoring:
+            self._stop_monitoring()
+
         if self._scylla_manager and not self.skip_manager_server:
             self._scylla_manager.stop(gently)
         kwargs = dict(**locals())
         del kwargs['self']
-        return self.stop_nodes(**kwargs)
+        del kwargs['keep_monitoring']
+        # The stack is already down (or kept); per-node syncs would be pointless.
+        self._notify_suspended = True
+        try:
+            return self.stop_nodes(**kwargs)
+        finally:
+            self._notify_suspended = False
 
     def get_scylla_mode(self):
         return self.scylla_mode
