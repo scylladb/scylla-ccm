@@ -2,6 +2,7 @@
 
 
 from datetime import datetime
+import contextlib
 import errno
 import functools
 import json
@@ -20,6 +21,7 @@ from enum import Enum
 import hashlib
 import sys
 import tempfile
+import mmap
 import uuid
 
 import logging
@@ -98,6 +100,67 @@ OPTION_ALIASES = {
     '-c': '--smp',
     '-m': '--memory',
 }
+
+
+def _probe_aio_nowait(path):
+    """True if an O_DIRECT RWF_NOWAIT read under *path* fails with EOPNOTSUPP (e.g. dm-crypt, tmpfs):
+    seastar treats it as a disk error, so scylla dies reading sstables on restart."""
+    if not hasattr(os, 'RWF_NOWAIT') or not hasattr(os, 'O_DIRECT'):
+        return False
+    probe = None
+    try:
+        fd, probe = tempfile.mkstemp(dir=path, prefix='.ccm-nowait-')
+        with os.fdopen(fd, 'wb') as f:
+            f.write(b'\0' * 4096)
+            f.flush()
+            os.fsync(f.fileno())
+            # drop the cached pages: a NOWAIT direct read over them can return EAGAIN and hide EOPNOTSUPP
+            os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        fd = os.open(probe, os.O_RDONLY | os.O_DIRECT)
+        try:
+            with mmap.mmap(-1, 4096) as buf:
+                os.preadv(fd, [buf], 0, os.RWF_NOWAIT)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        # None = couldn't tell (EAGAIN, no O_DIRECT, ENOSPC, ...): not cached, so a later start probes again
+        return True if e.errno == errno.EOPNOTSUPP else None
+    finally:
+        if probe:
+            with contextlib.suppress(OSError):
+                os.unlink(probe)
+    return False
+
+
+_AIO_NOWAIT_UNSUPPORTED = {}  # (st_dev, f_fsid) -> probe result; fsid guards against st_dev reuse after remounts
+
+
+def _arg_value(args, flag):
+    """Value of *flag* in a scylla arg list ('--flag v' or '--flag=v'), or None if absent."""
+    for i, a in enumerate(args):
+        if a == flag:
+            return args[i + 1] if i + 1 < len(args) and not args[i + 1].startswith('-') else ''
+        if a.startswith(flag + '='):
+            return a.split('=', 1)[1]
+    return None
+
+
+def aio_nowait_unsupported(path):
+    """True/False, or None when the probe couldn't tell."""
+    # on first start the dir may not exist yet; its nearest existing parent is on the same filesystem
+    path = os.path.abspath(path)
+    while not os.path.isdir(path) and os.path.dirname(path) != path:
+        path = os.path.dirname(path)
+    try:
+        dev = (os.stat(path).st_dev, os.statvfs(path).f_fsid)
+    except OSError:
+        return None
+    if dev not in _AIO_NOWAIT_UNSUPPORTED:
+        result = _probe_aio_nowait(path)
+        if result is None:
+            return None
+        _AIO_NOWAIT_UNSUPPORTED[dev] = result
+    return _AIO_NOWAIT_UNSUPPORTED[dev]
 
 
 def process_opts(opts):
@@ -837,6 +900,24 @@ class ScyllaNode(Node):
             )
         if commitlog_o_dsync_supported:
             args += ['--commitlog-use-o-dsync', '0']
+        # only O_DIRECT reads hit EOPNOTSUPP; buffered I/O (--kernel-page-cache 1) gets EAGAIN, which seastar retries
+        # judge page-cache use from what reaches scylla: docker's filter_args drops --kernel-page-cache
+        effective = self.filter_args(list(args)) if hasattr(self, 'filter_args') else args
+        kernel_page_cache = (_arg_value(effective, '--kernel-page-cache') or '').lower() in ('1', 'true', 'yes', 'on')
+        if _arg_value(args, '--linux-aio-nowait') is None and not kernel_page_cache:
+            # container nodes list in-container paths; probe the host side of their bind mounts instead
+            if hasattr(self, 'share_directories'):
+                io_dirs = [os.path.join(self.get_path(), d) for d in ('data', 'commitlogs', 'hints', 'view_hints')]
+            else:
+                io_dirs = [os.path.join(self.get_path(), d) for d in (data.get('data_file_directories') or ['data']) + [
+                    data[k] for k in ('commitlog_directory', 'schema_commitlog_directory', 'hints_directory', 'view_hints_directory')
+                    if data.get(k)]]  # relative entries are under the node dir, scylla's workdir
+            probes = {d: aio_nowait_unsupported(d) for d in io_dirs}
+            if any(probes.values()):
+                self.info("NOWAIT AIO unsupported on a data/commitlog filesystem; passing --linux-aio-nowait 0")
+                args += ['--linux-aio-nowait', '0']
+            elif None in probes.values():
+                self.info(f"NOWAIT AIO probe inconclusive for {[d for d, r in probes.items() if r is None]}; keeping NOWAIT")
 
         # The '--max-networking-io-control-blocks' was introduced by
         # https://github.com/scylladb/scylla/commit/2cfc517874e98c5780c1b1b4c38440a8123f86f6 from 4.6 version
