@@ -9,10 +9,61 @@ latency between racks and datacenters.
 
 - **Podman 4.0+** (rootless mode works)
 - **Linux kernel with `sch_netem` module** (`modprobe sch_netem`)
-- **iproute2** installed on the host (provides `tc` and `ip`)
+- **iproute2** installed on the host (provides `ip` and `tc`; on Fedora/RHEL
+  `tc` is in the separate `iproute-tc` package)
 - **util-linux** installed on the host (provides `nsenter`)
 - A ScyllaDB container image (e.g. `scylladb/scylla:2026.1`)
 - IP forwarding enabled: `sysctl net.ipv4.ip_forward=1`
+- For clusters of more than about 30 nodes, raised host limits: see
+  [Host limits for large clusters](#host-limits-for-large-clusters)
+
+`populate()` fails early if `nsenter` (needed with more than one rack) or `tc`
+(needed when a delay or packet loss applies) is missing, and logs a warning
+for each host limit below what the cluster needs.
+
+### Host limits for large clusters
+
+Two kernel limits, shared by all containers on the host, are too low by
+default for large clusters:
+
+- **`fs.aio-max-nr`** (default 65536). Each Scylla shard allocates 1024 Linux
+  AIO events, so a cluster needs `1024 × nodes × smp`, plus whatever other
+  processes on the host hold (`fs.aio-nr`). With the default 2 shards per node,
+  33 nodes are already over the default. Scylla then fails to start with
+  `Could not setup Async I/O`.
+- **`net.ipv4.neigh.default.gc_thresh3`** (default 1024), the size of the ARP
+  (neighbour) table. Every node resolves the other nodes in its rack and the
+  rack gateway, and the host resolves every node, so a cluster needs about
+  `Σ n × (n + 1) + nodes` entries, `n` being each rack's node count. For
+  example, 3 DCs × 3 racks × 11 nodes need 1287. Once the table is full, the
+  kernel logs `neighbour: arp_cache: neighbor table overflow!`, new
+  containers can't reach their peers, and nodes fail to join with errors such
+  as `Failed to mark node as alive`.
+
+To raise them until the next reboot:
+
+```bash
+sudo sysctl -w fs.aio-max-nr=1048576
+sudo sysctl -w net.ipv4.neigh.default.gc_thresh1=4096 \
+               net.ipv4.neigh.default.gc_thresh2=8192 \
+               net.ipv4.neigh.default.gc_thresh3=16384
+```
+
+To keep them across reboots, put the same settings in a file under
+`/etc/sysctl.d/`:
+
+```bash
+sudo tee /etc/sysctl.d/90-ccm-podman.conf <<'CONF'
+fs.aio-max-nr = 1048576
+net.ipv4.neigh.default.gc_thresh1 = 4096
+net.ipv4.neigh.default.gc_thresh2 = 8192
+net.ipv4.neigh.default.gc_thresh3 = 16384
+CONF
+sudo sysctl --system
+```
+
+These values cover about 500 nodes of 2 shards each, and about 16000
+neighbour entries, e.g. 9 racks of 40 nodes.
 
 ## Architecture
 
@@ -46,8 +97,9 @@ prefix. To force a specific prefix, set `CCM_PODMAN_SUBNET_PREFIX`, for example
 
 Traffic shaping uses the host's `tc`/`netem` binaries applied via `nsenter`
 into each container's network namespace.  This avoids installing networking
-tools inside the container image.  The host must have `iproute2` installed
-(provides `tc`) and the kernel's `sch_netem` module loaded.
+tools inside the container image.  The host must have `tc` installed
+(`iproute2`, or `iproute-tc` on Fedora/RHEL) and the kernel's `sch_netem`
+module loaded.
 
 Each container's `eth0` gets a classful `prio` qdisc with `u32` filters:
 
