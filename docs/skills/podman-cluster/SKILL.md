@@ -35,7 +35,9 @@ All parameters are optional. The default is a 45-node cluster across 3 DCs × 3 
 ## Prerequisites
 
 - Linux host with podman 4.0+
-- `tc` (iproute2) and `nsenter` (util-linux) for latency simulation
+- `tc` (iproute2; `iproute-tc` on Fedora/RHEL) and `nsenter` (util-linux) for latency simulation
+- For more than about 30 nodes (including the default 45-node cluster), raised `fs.aio-max-nr`
+  and ARP-table limits: see [Host limits for large clusters](../../podman-network-topology.md#host-limits-for-large-clusters)
 - `python3` with `ccm` installed from this repo
 - Sufficient disk/memory for the containers
 - For `--pinning`: enough host CPUs (`>= total_nodes * smp`)
@@ -51,6 +53,19 @@ command -v podman >/dev/null || { echo "podman not found"; exit 1; }
 command -v tc >/dev/null || { echo "tc not found"; exit 1; }
 command -v nsenter >/dev/null || { echo "nsenter not found"; exit 1; }
 ```
+
+Then check the host limits against the cluster size (`populate()` also logs a
+warning for each limit that is too low). Each node needs 2048 AIO events at the
+default 2 shards, and the ARP table needs about `n × (n + 1)` entries per rack
+of `n` nodes plus one per node:
+
+```bash
+sysctl fs.aio-max-nr fs.aio-nr net.ipv4.neigh.default.gc_thresh3
+```
+
+If they are too low, ask the user to raise them as described in
+[Host limits for large clusters](../../podman-network-topology.md#host-limits-for-large-clusters);
+this needs root.
 
 ### Step 2: Parse topology argument
 
