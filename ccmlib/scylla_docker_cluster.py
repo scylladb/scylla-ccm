@@ -396,7 +396,8 @@ class ScyllaDockerNode(ScyllaNode):
                     command=['-c', entrypoint_script],
                     user='0',
                     cap_add=['SYS_NICE', 'IPC_LOCK', 'SYS_RAWIO'],
-                    security_opt=['seccomp=unconfined'],
+                    # label=disable: scylla must reach the /tmp workdir symlink, which can't be relabeled
+                    security_opt=['seccomp=unconfined', 'label=disable'],
                     detach=True,
                 )
 
