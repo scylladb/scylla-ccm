@@ -562,7 +562,7 @@ class ScyllaDockerNode(ScyllaNode):
                        '--broadcast-rpc-address', '--api-address', '--alternator-address', '--alternator-port',
                        '--alternator-https-port', '--alternator-write-isolation', '--disable-version-check',
                        '--authenticator', '--authorizer', '--cluster-name', '--endpoint-snitch',
-                       '--replace-address-first-boot']:
+                       '--replace-address-first-boot', '--linux-aio-nowait']:
                 cleaned_args.append(arg)
                 cleaned_args.append(value)
         return cleaned_args
