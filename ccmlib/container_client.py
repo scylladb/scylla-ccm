@@ -499,6 +499,12 @@ class ContainerClient(ABC):
         status = stdout.strip()
         return status or None
 
+    def container_missing(self, container_id: str) -> bool:
+        """True only if the runtime reports no such container; any other failure is False."""
+        cmd = [self.runtime_name, 'container', 'inspect', '--format', '{{.Id}}', container_id]
+        returncode, stdout, stderr = self._run_command(cmd, check=False)
+        return returncode != 0 and 'no such container' in stderr.lower()
+
     def get_container_labels(self, container_id: str) -> Dict[str, str]:
         """
         Get the labels attached to a container.

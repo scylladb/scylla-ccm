@@ -2181,6 +2181,7 @@ class TestPodmanNodeRemoveAndStatus:
         node._cached_supervisor_programs = None
         replies = iter([
             SimpleNamespace(returncode=125, stdout="", stderr="database is locked"),  # discovery
+            SimpleNamespace(returncode=0, stdout="running\n", stderr=""),  # inspect: keep supervisor path
             SimpleNamespace(returncode=127, stdout="", stderr="not found"),  # supervisorctl status
             SimpleNamespace(returncode=0, stdout="running\n", stderr=""),  # podman inspect
         ])
@@ -2190,6 +2191,7 @@ class TestPodmanNodeRemoveAndStatus:
 
     def test_get_tool_runs_offline_container_when_stopped(self, monkeypatch, tmp_path):
         node = self._make_node()
+        node._update_config = lambda: None
         node._cached_supervisor_programs = set()
         node.cluster = SimpleNamespace(podman_image="img:tag")
         node.local_yaml_path = str(tmp_path / "conf")
@@ -2238,6 +2240,91 @@ class TestPodmanNodeRemoveAndStatus:
         )
         node.do_stop()
         assert calls == [("drain", node.pid, "/x/system.log")]
+
+    def test_reopened_stopped_node_uses_container_path(self, monkeypatch, tmp_path):
+        """A fresh ccm process can't exec-probe a stopped container; tools must still run offline."""
+        node = self._make_node()
+        node._update_config = lambda: None
+        node._cached_supervisor_programs = None
+        node.cluster = SimpleNamespace(podman_image="img:tag")
+        node.local_yaml_path = str(tmp_path / "conf")
+        node.share_directories = []
+        node.base_data_path = "/usr/lib/scylla"
+        node.get_path = lambda: str(tmp_path)
+
+        def fake_run(cmd, **kw):
+            if cmd[1] == "exec":
+                return SimpleNamespace(returncode=125, stdout="", stderr="container state improper")
+            return SimpleNamespace(returncode=0, stdout="exited\n", stderr="")
+
+        monkeypatch.setattr("ccmlib.container_client.run", fake_run)
+        assert node.service_status("scylla") == "EXITED"
+        assert node.get_tool("sstableverify")[1] == "run"
+
+    def test_unknown_status_neither_skips_stop_nor_runs_offline(self, monkeypatch):
+        from ccmlib.node import Status
+
+        node = self._make_node()
+        node._update_config = lambda: None
+        node._cached_supervisor_programs = set()
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            return SimpleNamespace(returncode=125, stdout="", stderr="database is locked")
+
+        monkeypatch.setattr("ccmlib.container_client.run", fake_run)
+        assert node.service_status("scylla") == "UNKNOWN"
+        assert node.get_tool("sstableverify")[1] == "exec"  # never beside a maybe-running scylla
+        with pytest.raises(RuntimeError, match="failed to stop"):
+            node.service_stop("scylla")
+        assert any(c[1] == "stop" for c in calls)
+        node.status, node._last_status_check = Status.UP, 0.0
+        assert node.is_running()  # unknown keeps the last known status
+
+    def test_removed_container_is_down_and_stop_is_skipped(self, monkeypatch):
+        node = self._make_node()
+        node._cached_supervisor_programs = set()
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            return SimpleNamespace(returncode=125, stdout="", stderr='Error: no such container "abc123"')
+
+        monkeypatch.setattr("ccmlib.container_client.run", fake_run)
+        assert node.service_status("scylla") == "DOWN"
+        node.service_stop("scylla")
+        assert not any(c[1] == "stop" for c in calls)
+
+    def test_get_tool_on_up_node_skips_inspect(self, monkeypatch):
+        from ccmlib.node import Status
+
+        node = self._make_node()
+        node._cached_supervisor_programs = set()
+        node.status = Status.UP
+        node._last_status_check = time.time()
+        calls = []
+        monkeypatch.setattr("ccmlib.container_client.run", lambda cmd, **kw: calls.append(cmd))
+        assert node.get_tool("nodetool")[1] == "exec"
+        assert calls == []
+
+    def test_get_tool_on_killed_decommissioned_node_runs_offline(self, monkeypatch, tmp_path):
+        from ccmlib.node import Status
+
+        node = self._make_node()
+        node._update_config = lambda: None
+        node._cached_supervisor_programs = set()
+        node.status = Status.DECOMMISSIONED
+        node.cluster = SimpleNamespace(podman_image="img:tag")
+        node.local_yaml_path = str(tmp_path / "conf")
+        node.share_directories = []
+        node.base_data_path = "/usr/lib/scylla"
+        node.get_path = lambda: str(tmp_path)
+        monkeypatch.setattr(
+            "ccmlib.container_client.run",
+            lambda *a, **kw: SimpleNamespace(returncode=0, stdout="exited\n", stderr=""),
+        )
+        assert node.get_tool("sstableverify")[1] == "run"
 
     def test_update_config_persists_zero_initial_token(self, tmp_path):
         """A valid token value of 0 must survive node.conf persistence."""
