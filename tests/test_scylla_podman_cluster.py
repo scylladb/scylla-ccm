@@ -790,6 +790,7 @@ class TestPodmanNodeBehavior:
         node.log_thread = None
         node.mark = 0
         node._fresh_container = False
+        node._cached_supervisor_programs = {"scylla"}
 
         cluster = SimpleNamespace(pinning=True, _cpu_assignments={})
 
@@ -1815,7 +1816,7 @@ class TestPodmanNodeRemoveAndStatus:
         node._log_manager = None
         node.status = SimpleNamespace()  # placeholder
         node._cached_nodetool_support = {}
-        node._cached_supervisor_programs = None
+        node._cached_supervisor_programs = {"scylla"}  # supervisord image unless a test says otherwise
         return node
 
     def test_grep_log_and_mark_log_start_the_log_stream(self, monkeypatch):
@@ -2104,6 +2105,7 @@ class TestPodmanNodeRemoveAndStatus:
 
         node = self._make_node()
         node.status = Status.UP
+        node._cached_supervisor_programs = None  # discovery uses up the first (RUNNING) reply
         call_count = {"status": 0}
 
         def fake_run(cmd, **kw):
@@ -2121,6 +2123,121 @@ class TestPodmanNodeRemoveAndStatus:
         # Should not raise, and should not try os.kill on a string pid
         node.wait_until_stopped(wait_seconds=5)
         assert not node.is_running()
+
+    def test_no_supervisord_image_uses_container_lifecycle(self, monkeypatch):
+        """Images without supervisord (scylla is PID 1): status/stop/kill map to the container."""
+        node = self._make_node()
+        node._cached_supervisor_programs = None
+        calls = []
+        state = {"status": "running"}
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            if cmd[1] == "exec":
+                return SimpleNamespace(returncode=127, stdout="", stderr="executable file `supervisorctl` not found")
+            if cmd[1] == "inspect":
+                return SimpleNamespace(returncode=0, stdout=state["status"] + "\n", stderr="")
+            if cmd[1] == "stop":
+                state["status"] = "exited"
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr("ccmlib.container_client.run", fake_run)
+
+        assert node.service_status("scylla") == "RUNNING"
+        node.kill(15)
+        assert ["podman", "kill", "-s", "15", "abc123"] in calls
+        node.service_stop("scylla")
+        assert ["podman", "stop", "-t", "900", "abc123"] in calls
+        assert node.service_status("scylla") == "EXITED"
+        # supervisorctl absence is probed once, not on every call
+        assert sum(c[1] == "exec" for c in calls) == 1
+
+    def test_failed_supervisor_probe_is_not_treated_as_absence(self, monkeypatch):
+        """Only exit 127 (supervisorctl missing) switches to container-level control."""
+        node = self._make_node()
+        node._cached_supervisor_programs = None
+        monkeypatch.setattr(
+            "ccmlib.container_client.run",
+            lambda *a, **kw: SimpleNamespace(returncode=125, stdout="", stderr="database is locked"),
+        )
+        assert node._uses_supervisor()
+        assert node._cached_supervisor_programs is None  # retried on the next call
+
+    def test_no_supervisord_stop_raises_when_container_keeps_running(self, monkeypatch):
+        node = self._make_node()
+        node._cached_supervisor_programs = set()
+        monkeypatch.setattr(
+            "ccmlib.container_client.run",
+            lambda cmd, **kw: SimpleNamespace(
+                returncode=0 if cmd[1] == "inspect" else 1, stdout="running\n", stderr="boom"
+            ),
+        )
+        with pytest.raises(RuntimeError, match="failed to stop"):
+            node.service_stop("scylla")
+
+    def test_late_127_switches_to_container_path(self, monkeypatch):
+        """A transient discovery failure must not leave stop/status reading 127 as DOWN."""
+        node = self._make_node()
+        node._cached_supervisor_programs = None
+        replies = iter([
+            SimpleNamespace(returncode=125, stdout="", stderr="database is locked"),  # discovery
+            SimpleNamespace(returncode=127, stdout="", stderr="not found"),  # supervisorctl status
+            SimpleNamespace(returncode=0, stdout="running\n", stderr=""),  # podman inspect
+        ])
+        monkeypatch.setattr("ccmlib.container_client.run", lambda *a, **kw: next(replies))
+        assert node.service_status("scylla") == "RUNNING"
+        assert node._cached_supervisor_programs == set()
+
+    def test_get_tool_runs_offline_container_when_stopped(self, monkeypatch, tmp_path):
+        node = self._make_node()
+        node._cached_supervisor_programs = set()
+        node.cluster = SimpleNamespace(podman_image="img:tag")
+        node.local_yaml_path = str(tmp_path / "conf")
+        node.share_directories = ["data"]
+        node.base_data_path = "/usr/lib/scylla"
+        node.get_path = lambda: str(tmp_path)
+        monkeypatch.setattr(
+            "ccmlib.container_client.run",
+            lambda *a, **kw: SimpleNamespace(returncode=0, stdout="exited\n", stderr=""),
+        )
+        cmd = node.get_tool("sstableverify")
+        assert cmd[1:3] == ["run", "--rm"]
+        assert cmd[cmd.index("--entrypoint") + 1] == "sstableverify"
+        assert f"{tmp_path}/data:/usr/lib/scylla/data:z" in cmd
+        assert "/tmp:/tmp" in cmd
+        assert cmd[cmd.index("-e") + 1] == "TMPDIR=/var/tmp"  # same env as the node container
+        assert f"org.scylladb.ccm-owner-pid={os.getpid()}" in cmd  # session cleanup can find it
+        assert cmd[-1] == "img:tag"
+
+    def test_unhandled_signal_to_pid1_warns(self, monkeypatch, caplog):
+        node = self._make_node()
+        node._cached_supervisor_programs = set()
+        monkeypatch.setattr(
+            "ccmlib.container_client.run",
+            lambda *a, **kw: SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+        node.kill(signal.SIGQUIT)
+        assert "drops it" in caplog.text
+        caplog.clear()
+        node.kill(signal.SIGABRT)  # seastar's re-raise is dropped too
+        assert "drops it" in caplog.text
+        caplog.clear()
+        node.kill(signal.SIGKILL)
+        node.kill(signal.SIGTERM)
+        assert "drops it" not in caplog.text
+
+    def test_do_stop_drains_log_without_supervisor(self, monkeypatch):
+        node = self._make_node()
+        node._cached_supervisor_programs = set()
+        node._stop_scylla = lambda gently: None
+        node.logfilename = lambda: "/x/system.log"
+        calls = []
+        node._log_manager = SimpleNamespace(
+            drain_stream=lambda cid, path: calls.append(("drain", cid, path)),
+            stop_stream=lambda cid: calls.append(("stop", cid)),
+        )
+        node.do_stop()
+        assert calls == [("drain", node.pid, "/x/system.log")]
 
     def test_update_config_persists_zero_initial_token(self, tmp_path):
         """A valid token value of 0 must survive node.conf persistence."""
