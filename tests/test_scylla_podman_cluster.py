@@ -2531,6 +2531,19 @@ class TestCpuPinning:
             "node3": [4, 5],
         }
 
+    def test_compute_assignments_never_started_node(self, monkeypatch):
+        """smp() is None until a node is started; fall back to its configured smp."""
+        cluster = self._make_cluster_with_nodes(monkeypatch, num_nodes=2, smp=None)
+        cluster.nodes["node1"]._conf_smp = 3
+        cluster.nodes["node2"]._conf_smp = 2
+
+        cluster._compute_cpu_assignments()
+
+        assert cluster._cpu_assignments == {
+            "node1": [0, 1, 2],
+            "node2": [3, 4],
+        }
+
     def test_compute_assignments_insufficient_cpus(self, monkeypatch):
         """5 nodes x 4 smp on a 16-core host -> unpinned now, but pinning stays enabled."""
         cluster = self._make_cluster_with_nodes(
