@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shlex
+import signal
 import threading
 import time
 import uuid
@@ -403,6 +404,18 @@ class PodmanProcess:
                 self.returncode = -1
 
         return self.returncode
+
+
+# podman states of a container whose main process has exited; "removed" is ours
+_STOPPED_STATES = ("exited", "stopped", "removed")
+
+# Signals that still reach scylla as a container's PID 1: KILL/STOP are forced by
+# the kernel, CONT always resumes, and scylla/seastar handles TERM/INT/HUP.
+# Any other default-action signal is dropped for a PID-namespace init, including
+# seastar's SIG_DFL re-raise of ABRT/SEGV: they print a backtrace but don't kill it.
+_PID1_SIGNALS = {str(int(s)) for s in (signal.SIGKILL, signal.SIGSTOP, signal.SIGCONT,
+                                        signal.SIGTERM, signal.SIGINT, signal.SIGHUP)} | {
+    "KILL", "STOP", "CONT", "TERM", "INT", "HUP"}
 
 
 def _get_container_host_pid(container_id):
@@ -1847,6 +1860,11 @@ class ScyllaPodmanNode(ScyllaNode):
         returncode, stdout, stderr = self.get_container_client().exec_command(
             self.pid, ["supervisorctl", "status"]
         )
+        # Images since scylla ff2df292c6 have no supervisord: scylla is the
+        # container's main process.  127 = command not found in the container.
+        if returncode == 127:
+            self._cached_supervisor_programs = set()
+            return self._cached_supervisor_programs
         # supervisorctl status exits with code 1 whenever any process is not
         # RUNNING (e.g. STOPPED after a graceful stop).  The output is still
         # valid program-list output, so parse it regardless of returncode.
@@ -1861,6 +1879,29 @@ class ScyllaPodmanNode(ScyllaNode):
         if programs:
             self._cached_supervisor_programs = programs
         return programs
+
+    def _uses_supervisor(self):
+        """False only once supervisorctl is confirmed missing (scylla is the container's main process).
+
+        A failed probe (container stopped, transient exec error) is not proof of
+        absence, so it keeps the supervisor path rather than acting on the container.
+        """
+        self._supervisor_program_names()
+        if self._cached_supervisor_programs is None and self.pid is not None:
+            # the probe failed: a stopped container has no supervisord to talk to
+            # on any image (and a reopened ccm can't probe one), so it gets the
+            # container path; a running or unknown one keeps the supervisor path
+            return self._container_status() not in _STOPPED_STATES
+        return self._cached_supervisor_programs != set()
+
+    def _container_status(self):
+        client = self.get_container_client()
+        # shortcut: one retry covers transient inspect failures (DB lock), as in create_container().
+        status = client.get_container_status(self.pid) or client.get_container_status(self.pid)
+        # a removed container is down for good; only an unexplained inspect failure is unknown
+        if status is None and client.container_missing(self.pid):
+            return "removed"
+        return status
 
     def _scylla_service_name(self):
         programs = self._supervisor_program_names()
@@ -2120,13 +2161,19 @@ class ScyllaPodmanNode(ScyllaNode):
                     return
                 LOGGER.info("Start args changed for %s; recreating container", self.name)
             else:
-                LOGGER.warning(
+                # a stopped node without supervisord leaves an exited container behind
+                log = LOGGER.info if status == "exited" else LOGGER.warning
+                log(
                     "Container %s for node %s is no longer running (status: %s); "
                     "will recreate",
                     self.pid,
                     self.name,
                     status or "not found",
                 )
+            # without supervisord the container's own log is the only copy of
+            # that run's output: pull the unstreamed rest before removing it
+            if status in ("exited", "stopped") and self._log_manager:
+                self._log_manager.drain_stream(self.pid, self.logfilename())
             # Clean up the old container
             _remove_named_container_if_safe(
                 self.pid, allow_remove_current_running=True, own_mount=self.local_yaml_path
@@ -2160,14 +2207,7 @@ class ScyllaPodmanNode(ScyllaNode):
 
         self._prepare_bind_mounts()
 
-        # /tmp is excluded from SELinux relabeling below (shared system
-        # path; some policies refuse it, and it's used by other processes).
-        volumes = {
-            self.local_yaml_path: "/etc/scylla",
-            "/tmp": "/tmp",
-        }
-        for d in self.share_directories:
-            volumes[os.path.join(self.get_path(), d)] = os.path.join(self.base_data_path, d)
+        volumes = self._container_volumes()
 
         existing_container = _remove_named_container_if_safe(
             self.podman_name,
@@ -2247,6 +2287,17 @@ class ScyllaPodmanNode(ScyllaNode):
                 self.pid = None
             raise
 
+
+    def _container_volumes(self):
+        # /tmp is excluded from SELinux relabeling by run_container() (shared
+        # system path; some policies refuse it, and it's used by other processes).
+        volumes = {
+            self.local_yaml_path: "/etc/scylla",
+            "/tmp": "/tmp",
+        }
+        for d in self.share_directories:
+            volumes[os.path.join(self.get_path(), d)] = os.path.join(self.base_data_path, d)
+        return volumes
 
     def _setup_routes(self):
         """Add IP routes inside the container for cross-rack connectivity.
@@ -2373,6 +2424,17 @@ class ScyllaPodmanNode(ScyllaNode):
                 service_name, self.name, current_status,
             )
             return
+        if not self._uses_supervisor():
+            # same grace period supervisord's stopwaitsecs gave scylla
+            self.get_container_client().stop_container(self.pid, timeout=900)
+            self._last_status_check = 0.0
+            # stop_container() only logs failures: require a confirmed stop
+            status = self._container_status()
+            if status not in _STOPPED_STATES:
+                raise RuntimeError(
+                    f"service {service_name} failed to stop in {self.name} (container status: {status})"
+                )
+            return
         returncode, stdout, stderr = self.get_container_client().exec_command(
             self.pid, ["supervisorctl", "stop", service_name]
         )
@@ -2386,9 +2448,20 @@ class ScyllaPodmanNode(ScyllaNode):
     def service_status(self, service_name):
         if self.pid is None:
             return "DOWN"
+        if not self._uses_supervisor():
+            # scylla is the container's main process: its state is the container's
+            status = self._container_status()
+            if status is None:
+                return "UNKNOWN"  # not DOWN: service_stop() must not skip a node it can't see
+            if status == "removed":
+                return "DOWN"
+            return "RUNNING" if status == "running" else status.upper()
         returncode, stdout, stderr = self.get_container_client().exec_command(
             self.pid, ["supervisorctl", "status", service_name]
         )
+        if returncode == 127:  # the discovery probe failed transiently; now we know
+            self._cached_supervisor_programs = set()
+            return self.service_status(service_name)
         # supervisorctl status <name> exits with 1 when the process exists but
         # is not RUNNING (e.g. STOPPED/EXITED/FATAL).  The second token on
         # stdout is still the status string we need.  Only fall back to DOWN
@@ -2713,8 +2786,9 @@ class ScyllaPodmanNode(ScyllaNode):
 
         # supervisord auto-starts Scylla in fresh containers, so no explicit
         # service_start is needed here.  Only restarted containers (after
-        # do_stop) need manual start.
-        if not self._fresh_container:
+        # do_stop) need manual start; without supervisord a stopped container
+        # was already recreated by create_container().
+        if not self._fresh_container and self._uses_supervisor():
             scylla_status = self.service_status(self._scylla_service_name())
             if scylla_status and scylla_status.upper() not in ("RUNNING", "STARTING"):
                 self.service_start(self._scylla_service_name())
@@ -2752,6 +2826,9 @@ class ScyllaPodmanNode(ScyllaNode):
         returncode, stdout, stderr = self.get_container_client().exec_command(
             self.pid, ["supervisorctl", "pid", service_name]
         )
+        if returncode == 127:
+            self._cached_supervisor_programs = set()
+            return None
         if returncode != 0 or not stdout.strip():
             log = LOGGER.warning if warn_prefix else LOGGER.debug
             log(
@@ -2771,12 +2848,22 @@ class ScyllaPodmanNode(ScyllaNode):
 
     def _signal_service(self, service_name, sig_name, warn_prefix=None):
         """Send `sig_name` (e.g. '9', 'STOP', 'CONT') to *service_name*'s process."""
-        pid = self._get_service_pid(service_name, warn_prefix=warn_prefix)
-        if pid is None:
-            return
-        self.get_container_client().exec_command(
-            self.pid, ["bash", "-c", f"kill -{sig_name} {pid}"]
-        )
+        if self._uses_supervisor():
+            pid = self._get_service_pid(service_name, warn_prefix=warn_prefix)
+            if pid is not None:
+                self.get_container_client().exec_command(
+                    self.pid, ["bash", "-c", f"kill -{sig_name} {pid}"]
+                )
+                return
+            # _get_service_pid() caches set() once supervisorctl turns out missing (127)
+            if self._cached_supervisor_programs != set():
+                return
+        if sig_name not in _PID1_SIGNALS:
+            LOGGER.warning(
+                "%s: scylla is the container's PID 1 and won't die from signal %s; "
+                "for a default action the kernel drops it", self.name, sig_name,
+            )
+        self.get_container_client().kill_container(self.pid, sig_name)
 
     def do_stop(self, gently=True):
         if not self.pid:
@@ -2786,7 +2873,11 @@ class ScyllaPodmanNode(ScyllaNode):
             self._stop_scylla(gently)
         finally:
             if self._log_manager:
-                self._log_manager.stop_stream(self.pid)
+                if self._cached_supervisor_programs == set():
+                    # the container exited: let `logs -f` reach EOF instead of cutting it off
+                    self._log_manager.drain_stream(self.pid, self.logfilename())
+                else:
+                    self._log_manager.stop_stream(self.pid)
         # A decommissioned node never leaves DECOMMISSIONED on its own; stop makes it DOWN.
         if self.status == Status.DECOMMISSIONED:
             self.status = Status.DOWN
@@ -2938,8 +3029,8 @@ class ScyllaPodmanNode(ScyllaNode):
         scylla_status = self.service_status(self._scylla_service_name())
         if scylla_status and scylla_status.upper() == "RUNNING":
             new_status = Status.UP
-        elif self.status == Status.DECOMMISSIONED:
-            return
+        elif self.status == Status.DECOMMISSIONED or scylla_status == "UNKNOWN":
+            return  # an unreadable container state must not mark a live node DOWN
         else:
             new_status = Status.DOWN
         if new_status != self.status:
@@ -2961,7 +3052,22 @@ class ScyllaPodmanNode(ScyllaNode):
     def get_tool(self, toolname):
         if self.pid is None:
             raise RuntimeError(f"Cannot run {toolname} on {self.name}: no running container")
-        podman_bin = self.get_container_client().runtime_path
+        client = self.get_container_client()
+        podman_bin = client.runtime_path
+        # is_live() reuses the status cache, so tools on an up node (nodetool) add no inspect;
+        # not is_running(): DECOMMISSIONED sticks after a kill and would hide the exit
+        if (not self._uses_supervisor() and not self.is_live()
+                and self._container_status() in _STOPPED_STATES):
+            # a stopped node without supervisord has no live container to exec
+            # into: run offline tools (sstable*, scrub) in a throwaway one
+            cmd = [podman_bin, "run", "--rm", "-i", "--network", "none", "--entrypoint", toolname]
+            for host_path, container_path in self._container_volumes().items():
+                cmd += ["-v", f"{host_path}:{container_path}" + ("" if host_path == "/tmp" else ":z")]
+            for key, value in _CONTAINER_ENV.items():
+                cmd += ["-e", f"{key}={value}"]
+            for key, value in _resource_labels().items():  # lets cleanup find an interrupted run
+                cmd += ["--label", f"{key}={value}"]
+            return cmd + [self.cluster.podman_image]
         return [podman_bin, "exec", "-i", f"{self.pid}", f"{toolname}"]
 
     def _find_cmd(self, command_name):
