@@ -19,7 +19,7 @@ from subprocess import run, PIPE
 
 from ruamel.yaml import YAML
 
-from ccmlib import common
+from ccmlib import common, podman_host_checks
 from ccmlib.container_client import (
     ContainerClientError,
     ContainerLogManager,
@@ -1118,8 +1118,6 @@ class ScyllaPodmanCluster(ScyllaCluster):
                 "ipformat is ignored for podman clusters (IPs come from network topology)"
             )
 
-        self._ensure_image_pulled()
-
         # Parse the topology exactly like the base class does
         topology = self._parse_topology(nodes)
 
@@ -1135,6 +1133,16 @@ class ScyllaPodmanCluster(ScyllaCluster):
 
         if node_count < 1:
             raise common.ArgumentError(f"invalid topology {topology}")
+
+        # Before the image pull, so a missing tool isn't reported minutes later.
+        podman_host_checks.check_host_tools(PodmanNetworkTopology(
+            cluster_name=self.network_cluster_name(),
+            topology=topology,
+            inter_rack_delay_ms=self.inter_rack_delay_ms,
+            inter_dc_delay_ms=self.inter_dc_delay_ms,
+            packet_loss_percent=self.packet_loss_percent,
+        ))
+        self._ensure_image_pulled()
 
         for i in range(1, node_count + 1):
             if f"node{i}" in self.nodes:
@@ -1228,6 +1236,10 @@ class ScyllaPodmanCluster(ScyllaCluster):
         if self.pinning:
             self._refresh_cpu_assignments()
 
+        podman_host_checks.warn_host_limits(
+            self.network_topology.topology,
+            total_shards=sum(int(node.smp()) for node in self.nodes.values()),
+        )
         return self
 
     # Scaled with cluster size (container creation is serialised, ~20 s per
