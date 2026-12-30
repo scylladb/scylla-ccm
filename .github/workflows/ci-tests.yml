@@ -37,15 +37,15 @@ jobs:
   ci-without-nix:
     name: CCM Integration tests
     needs: resolve-scylla-version
-    uses: ./.github/workflows/integration-tests.yml
+    uses: $/.github/workflows/integration-tests.yml
     with:
       scylla_version: ${{ needs.resolve-scylla-version.outputs.scylla_version }}
   ci-with-nix:
     name: CCM Integration tests (using Nix)
     needs: resolve-scylla-version
-    uses: ./.github/workflows/nix.yml
+    uses: $/.github/workflows/nix.yml
     with:
       scylla_version: ${{ needs.resolve-scylla-version.outputs.scylla_version }}
   ci-docker:
     name: Docker/Podman Integration tests
-    uses: ./.github/workflows/docker-tests.yml
+    uses: $/.github/workflows/docker-tests.yml

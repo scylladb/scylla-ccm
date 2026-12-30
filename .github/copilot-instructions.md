@@ -92,9 +92,13 @@ The CI runs on push/PR to `master` and `next*` branches:
    - Python versions: 3.11, 3.12, 3.13, 3.14
    - Runs: `uv sync` → downloads Scylla binaries → `uv run python -m pytest ./tests -x`
 
-2. **nix.yml** - Nix-based tests (Python 3.9 and 3.11)
+2. **nix.yml** - Nix-based tests (Python 3.13)
 
-3. **trigger_jenkins.yaml** - Triggers Jenkins for `next*` branches
+3. **docker-tests.yml** - Docker and Podman tests
+
+**ci-tests.yml** resolves the latest Scylla release and calls the three workflows above.
+
+**call_jira_sync.yml** syncs PR events to Jira. It must never check out or run PR code.
 
 ## Key Environment Variables
 
