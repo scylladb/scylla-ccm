@@ -318,11 +318,11 @@ class TestPodmanNetworkTopology:
             PodmanNetworkTopology(cluster_name="test", topology=topology)
 
     def test_validation_reserves_monitoring_ip(self):
-        """253 nodes would take gateway-1, which monitoring's Prometheus uses."""
-        topology = OrderedDict([("dc1", OrderedDict([("RAC1", 253)]))])
-        with pytest.raises(ValueError, match="monitoring"):
+        """150+ nodes would take the loader band and gateway-1, which monitoring's Prometheus uses."""
+        topology = OrderedDict([("dc1", OrderedDict([("RAC1", 150)]))])
+        with pytest.raises(ValueError, match=r"max 149 nodes .*loaders from .150, monitoring at .253"):
             PodmanNetworkTopology(cluster_name="test", topology=topology)
-        PodmanNetworkTopology(cluster_name="test", topology=OrderedDict([("dc1", OrderedDict([("RAC1", 252)]))]))
+        PodmanNetworkTopology(cluster_name="test", topology=OrderedDict([("dc1", OrderedDict([("RAC1", 149)]))]))
         # A rack saved before the reservation must still load (to stop/remove it).
         loaded = PodmanNetworkTopology.from_dict("test", {"topology": {"dc1": {"RAC1": 253}}})
         assert len(loaded.node_assignments) == 253
@@ -2720,6 +2720,7 @@ class TestCpuPinning:
         cluster.prometheus_port = 9090
         cluster.alertmanager_port = 9093
         cluster.monitoring_alertmanager = True
+        cluster.loader_set = None
 
         monkeypatch.setattr(cluster, "get_path", lambda: str(tmp_path))
 
@@ -2759,6 +2760,7 @@ class TestCpuPinning:
         cluster.prometheus_port = 9090
         cluster.alertmanager_port = 9093
         cluster.monitoring_alertmanager = True
+        cluster.loader_set = None
 
         monkeypatch.setattr(cluster, "get_path", lambda: str(tmp_path))
 

@@ -2057,7 +2057,7 @@ class TestConfigPersistence:
             podman_image='img', container_runtime=None, cluster_network=None, pinning=False,
             inter_rack_delay_ms=1, inter_dc_delay_ms=50, packet_loss_percent=0.0, network_topology=None,
             monitoring_enabled=True, monitoring_dir='/mon', grafana_port=3011,
-            prometheus_port=9101, alertmanager_port=9104, monitoring_alertmanager=False,
+            prometheus_port=9101, alertmanager_port=9104, monitoring_alertmanager=False, loader_set=None,
         )
         cluster._update_config()
         with open(tmp_path / 'test' / 'cluster.conf') as f:
@@ -3034,7 +3034,7 @@ class TestReviewFixesRound6:
             podman_image='img', container_runtime=None, cluster_network=None, pinning=False,
             inter_rack_delay_ms=1, inter_dc_delay_ms=50, packet_loss_percent=0.0, network_topology=None,
             monitoring_enabled=True, monitoring_dir=None, grafana_port=3000, prometheus_port=9090,
-            alertmanager_port=9093, monitoring_alertmanager=True, monitoring_runtime='podman',
+            alertmanager_port=9093, monitoring_alertmanager=True, monitoring_runtime='podman', loader_set=None,
         )
         cluster._update_config()
         with open(tmp_path / 'test' / 'cluster.conf') as f:

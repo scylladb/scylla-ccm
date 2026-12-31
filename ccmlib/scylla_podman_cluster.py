@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shlex
+import sys
 import threading
 import time
 import uuid
@@ -63,6 +64,9 @@ def _get_podman_client():
 #   Node IPs within a rack: 10.{prefix_octet}.{rack_idx}.{node_idx}
 DEFAULT_RACK_SUBNET_PREFIX = "10.89"
 RACK_GATEWAY_HOST = 254
+# Reserved band for latte loader containers within each rack (see ccmlib/scylla_loaders.py).
+LOADER_HOST_BASE = 150
+LOADER_HOST_MAX = 249  # inclusive; up to 100 loaders per rack
 SUBNET_PREFIX_ENV = "CCM_PODMAN_SUBNET_PREFIX"
 CONTAINER_NET_INTERFACE = os.environ.get("CCM_PODMAN_NET_INTERFACE", "eth0")
 
@@ -655,8 +659,8 @@ class PodmanNetworkTopology:
             inter_dc_delay_ms: Latency in ms between different DCs
             packet_loss_percent: Packet loss percentage for cross-DC traffic
             subnet_prefix: The 10.x prefix used for rack subnets (for example 10.89)
-            reserve_monitoring_ip: keep gateway-1 free for Prometheus (off on load,
-                so racks saved before the reservation still load)
+            reserve_monitoring_ip: keep gateway-1 (Prometheus) and the loader band free
+                (off on load, so racks saved before the reservation still load)
         """
         self.cluster_name = cluster_name
         self.topology = topology
@@ -706,10 +710,12 @@ class PodmanNetworkTopology:
                 gateway = f"{self.subnet_prefix}.{rack_idx}.{RACK_GATEWAY_HOST}"
                 network_name = self._network_name(dc, rack)
 
-                # Gateway-1 is reserved for the monitoring Prometheus, which can be enabled later.
-                max_nodes = RACK_GATEWAY_HOST - (2 if self.reserve_monitoring_ip else 1)
+                # Gateway-1 (monitoring Prometheus) and the loader band are reserved in every rack,
+                # as both can be enabled later.
+                max_nodes = LOADER_HOST_BASE - 1 if self.reserve_monitoring_ip else RACK_GATEWAY_HOST - 1
                 if node_count > max_nodes:
-                    reserved = f", monitoring at .{RACK_GATEWAY_HOST - 1}" if self.reserve_monitoring_ip else ""
+                    reserved = (f", loaders from .{LOADER_HOST_BASE}, monitoring at .{RACK_GATEWAY_HOST - 1}"
+                                if self.reserve_monitoring_ip else "")
                     raise ValueError(
                         f"Too many nodes ({node_count}) in {dc}/{rack}: "
                         f"max {max_nodes} nodes per rack "
@@ -1045,6 +1051,7 @@ class ScyllaPodmanCluster(ScyllaCluster):
         self.packet_loss_percent = kwargs.pop("packet_loss_percent", 0.0)
         self.pinning = kwargs.pop("pinning", False)
         self.network_topology = None
+        self.loader_set = None  # LoaderSet; created lazily, see get_loader_set()
         self._cpu_assignments = {}
         self._cpu_assignments_lock = threading.Lock()
         # Lock protecting the one-time image config extraction (see _get_image_conf_cache_dir).
@@ -1098,6 +1105,13 @@ class ScyllaPodmanCluster(ScyllaCluster):
     def get_container_client(self):
         """Return the shared PodmanClient used for all container operations."""
         return _get_podman_client()
+
+    def get_loader_set(self):
+        """Return this cluster's LoaderSet, creating it on first use."""
+        from ccmlib.scylla_loaders import LoaderSet
+        if self.loader_set is None:
+            self.loader_set = LoaderSet(self)
+        return self.loader_set
 
     def populate(
         self,
@@ -1671,9 +1685,14 @@ class ScyllaPodmanCluster(ScyllaCluster):
 
     def remove(
         self, node=None, wait_other_notice=False, other_nodes=None, remove_node_dir=True,
-        keep_monitoring=False,
+        keep_monitoring=False, keep_loaders=False,
     ):
         """Remove the cluster or a single node: stop containers, remove networks."""
+        if node is None and not keep_loaders and getattr(self, "loader_set", None):
+            failed_loaders = self.loader_set.remove()
+            if failed_loaders:
+                # They bind-mount <cluster>/loaders and sit on the rack networks: keep all for a retry.
+                raise RuntimeError(f"remove() kept the cluster: loaders {failed_loaders} were not removed")
         if node is not None:
             # Let the base class do orderly teardown first (removes from
             # self.nodes, honours wait_other_notice, calls node.stop()).
@@ -1722,6 +1741,7 @@ class ScyllaPodmanCluster(ScyllaCluster):
                     other_nodes=other_nodes,
                     remove_node_dir=remove_node_dir,
                     keep_monitoring=keep_monitoring,
+                    keep_loaders=keep_loaders,
                 )
                 removed = True
             finally:
@@ -1733,7 +1753,13 @@ class ScyllaPodmanCluster(ScyllaCluster):
                             self.monitoring_stack.stop()
                     except Exception:
                         LOGGER.warning("Failed to stop monitoring during remove()", exc_info=True)
-                if self.network_topology:
+                keeping_loaders = keep_loaders and self.loader_set and self.loader_set.loaders
+                if self.network_topology and keeping_loaders:
+                    networks = " ".join(i["network_name"] for i in self.network_topology.rack_networks.values())
+                    # Same-named clusters can't be recreated while these exist.
+                    print(f"Kept networks used by the kept loaders: {networks}; after removing the loaders, "
+                          f"remove with: podman network rm {networks}", file=sys.stderr)
+                if self.network_topology and not keeping_loaders:
                     try:
                         if keep_monitoring:
                             self._detach_kept_monitoring()
@@ -1772,6 +1798,8 @@ class ScyllaPodmanCluster(ScyllaCluster):
         }
         if self.network_topology:
             cluster_config["network_topology"] = self.network_topology.to_dict()
+        if self.loader_set:
+            cluster_config["loaders"] = self.loader_set.to_dict()
 
         with open(filename, "w", encoding="utf-8") as f:
             YAML().dump(cluster_config, f)
