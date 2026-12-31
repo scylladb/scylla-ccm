@@ -3,7 +3,7 @@ Helpers for finding which ScyllaDB releases are current, based on the same
 sources used by scylla-cluster-tests (SCT):
 
 * the list of supported versions published in the ScyllaDB docs
-* the version check service used by `scylla_setup`
+* `latest.yaml` in the downloads bucket, which scylla-pkg updates on every GA promotion
 """
 import argparse
 import re
@@ -11,11 +11,12 @@ from functools import lru_cache
 
 from ccmlib.utils.net import http_get
 from packaging.version import Version
+from ruamel.yaml import YAML
 
 SUPPORTED_VERSIONS_URL = (
     "https://raw.githubusercontent.com/scylladb/scylladb-docs-homepage/main/docs/_static/data/supported_versions.json"
 )
-CHECK_VERSION_URL = "https://repositories.scylladb.com/scylla/check_version?system=scylla"
+LATEST_RELEASE_URL = "https://s3.amazonaws.com/downloads.scylladb.com/downloads/scylla/latest.yaml"
 
 
 @lru_cache(maxsize=None)
@@ -42,15 +43,19 @@ def get_supported_scylla_versions(url: str = SUPPORTED_VERSIONS_URL) -> tuple[st
 
 
 @lru_cache(maxsize=None)
-def get_latest_scylla_release(url: str = CHECK_VERSION_URL) -> str:
+def get_latest_scylla_release(url: str = LATEST_RELEASE_URL) -> str:
     """
-    Return the latest ScyllaDB release, as advertised by the service `scylla_setup` uses.
+    Return the latest GA ScyllaDB release: `latest` in the downloads bucket's latest.yaml.
 
     e.g. "2026.3.1"
     """
     response = http_get(url, timeout=30)
     response.raise_for_status()
-    return response.json()["version"]
+    content = YAML(typ="safe").load(response.text)
+    latest = content.get("latest") if isinstance(content, dict) else None
+    if not (isinstance(latest, str) and re.fullmatch(r"\d+\.\d+\.\d+", latest)):
+        raise ValueError(f"{url} has no GA version in 'latest': {latest!r}")
+    return latest
 
 
 def main():
