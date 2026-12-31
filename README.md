@@ -174,6 +174,8 @@ cd /path/to/scylla
 ccm create my_local_cluster --scylla -n 3
 ```
 
+With `manager_own_db`, `manager_db_install_dir` must be a Scylla source tree dir (release mode) or its `build/<mode>` dir, not a relocatable package dir.
+
 Requirements
 ------------
 
@@ -191,6 +193,7 @@ Requirements
     sudo ifconfig lo0 alias 127.0.0.3 up
     # ... add more as needed
     ```
+  - With `manager_own_db`, scylla-manager's DB node also needs `127.0.0.201` (on the cluster's ipprefix)
 
 By default ccm will look for Java in `/usr/lib/jvm` directory. If you have a custom Java installation directory,
 you can provide `CUSTOM_JAVA_HOME` env variable. When this environment variable is set, ccm will assume Java binary is available
