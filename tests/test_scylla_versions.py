@@ -18,10 +18,11 @@ SUPPORTED_VERSIONS_JSON = {
 }
 
 
-def mock_response(json_data):
+def mock_response(json_data=None, text=""):
     response = MagicMock()
     response.raise_for_status.return_value = None
     response.json.return_value = json_data
+    response.text = text
     return patch("ccmlib.utils.scylla_versions.http_get", return_value=response)
 
 
@@ -46,5 +47,18 @@ def test_get_supported_scylla_versions_none_supported():
 
 
 def test_get_latest_scylla_release():
-    with mock_response({"version": "2026.3.1", "latest_patch_version": "2026.3.1"}):
-        assert get_latest_scylla_release() == "2026.3.1"
+    with mock_response(text="# Updated by scylla-pkg\nlatest: 2026.4.2\nseries:\n  '2026.4': 2026.4.2\n"):
+        assert get_latest_scylla_release() == "2026.4.2"
+
+
+@pytest.mark.parametrize("text", [
+    pytest.param("", id="empty"),
+    pytest.param("- 2026.4.0\n", id="not_a_mapping"),
+    pytest.param("series:\n  '2026.4': 2026.4.0\n", id="no_latest"),
+    pytest.param("latest: 2026.4.0~rc1\n", id="rc"),
+    pytest.param("latest: 2026.4\n", id="series_only"),
+])
+def test_get_latest_scylla_release_without_ga(text):
+    with mock_response(text=text):
+        with pytest.raises(ValueError, match="has no GA version in 'latest'"):
+            get_latest_scylla_release()
