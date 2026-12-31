@@ -1133,6 +1133,16 @@ class TestContainerLogManager:
         process.stdout = stdout()
         return process
 
+    def test_drain_stream_copies_remaining_log_and_unregisters(self, mock_which, tmp_path):
+        manager = ContainerLogManager(self._make_client(mock_which))
+        log_file = tmp_path / "system.log"
+        fake_process = MagicMock()
+        fake_process.stdout = iter(["last words\n"])
+        with patch('ccmlib.container_client.Popen', return_value=fake_process):
+            manager.drain_stream('container123', str(log_file))
+        assert log_file.read_text() == "last words\n"
+        assert 'container123' not in manager._streams
+
     def test_start_stream_is_idempotent(self, mock_which, tmp_path):
         client = self._make_client(mock_which)
         manager = ContainerLogManager(client)

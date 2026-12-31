@@ -299,6 +299,13 @@ class ContainerClient(ABC):
         else:
             LOGGER.info(f"Stopped container: {container_id[:12]}")
     
+    def kill_container(self, container_id: str, signal: str) -> None:
+        """Send *signal* (name or number) to the container's main process."""
+        cmd = [self.runtime_name, 'kill', '-s', str(signal), container_id]
+        returncode, stdout, stderr = self._run_command(cmd, check=False)
+        if returncode != 0:
+            LOGGER.warning(f"Failed to send signal {signal} to container '{container_id}': {stderr}")
+
     def remove_container(
         self,
         container_id: str,
@@ -491,6 +498,12 @@ class ContainerClient(ABC):
             return None
         status = stdout.strip()
         return status or None
+
+    def container_missing(self, container_id: str) -> bool:
+        """True only if the runtime reports no such container; any other failure is False."""
+        cmd = [self.runtime_name, 'container', 'inspect', '--format', '{{.Id}}', container_id]
+        returncode, stdout, stderr = self._run_command(cmd, check=False)
+        return returncode != 0 and 'no such container' in stderr.lower()
 
     def get_container_labels(self, container_id: str) -> Dict[str, str]:
         """
@@ -884,6 +897,15 @@ class ContainerLogManager:
         )
         thread.start()
         state.thread = thread
+
+    def drain_stream(self, container_id: str, log_file_path: str, timeout: float = 30) -> None:
+        """Copy what is left of a stopped container's log; `logs -f` ends at its EOF."""
+        self.start_stream(container_id, log_file_path)
+        with self._lock:
+            state = self._streams.get(container_id)
+        if state is not None and state.thread is not None:
+            state.thread.join(timeout)
+        self.stop_stream(container_id)
 
     def stop_stream(self, container_id: str) -> None:
         """Stop the log stream for *container_id*, if one is active."""
